@@ -608,6 +608,19 @@ class _DyingSSEStream(httpx2.AsyncByteStream):
         pass
 
 
+class _PrimingThenClosedSSEStream(httpx2.AsyncByteStream):
+    """Emits one resumption anchor, then closes without a response."""
+
+    def __init__(self, event_id: str) -> None:
+        self._event = f"id: {event_id}\nevent: message\nretry: 0\ndata:\n\n".encode()
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield self._event
+
+    async def aclose(self) -> None:
+        pass
+
+
 @pytest.mark.anyio
 async def test_a_non_resumable_sse_drop_resolves_the_request_with_an_error() -> None:
     """A per-request SSE stream that dies having carried no event ids can never deliver its
@@ -728,6 +741,39 @@ async def test_exhausted_reconnection_attempts_resolve_the_request_with_an_error
                 _abandoned_request_context(http, send), "evt-7", None, MAX_RECONNECTION_ATTEMPTS
             )
             reply = await receive.receive()
+    assert isinstance(reply, SessionMessage)
+    assert isinstance(reply.message, JSONRPCError)
+    assert reply.message.id == "listen-1"
+    assert reply.message.error.code == CONNECTION_CLOSED
+    send.close()
+    receive.close()
+
+
+@pytest.mark.anyio
+async def test_empty_reconnected_streams_exhaust_the_reconnection_budget() -> None:
+    """A request SSE stream that reconnects but keeps closing still resolves instead of retrying forever."""
+    transport = StreamableHTTPTransport("http://test/mcp")
+    send, receive = create_context_streams[SessionMessage | Exception](1)
+    requests: list[httpx2.Request] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        if len(requests) > MAX_RECONNECTION_ATTEMPTS:
+            return httpx2.Response(500)
+        return httpx2.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=_PrimingThenClosedSSEStream(f"evt-{len(requests)}"),
+        )
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http:
+        with anyio.fail_after(5):
+            await transport._handle_reconnection(  # pyright: ignore[reportPrivateUsage]
+                _abandoned_request_context(http, send), "evt-0", 0
+            )
+            reply = await receive.receive()
+
+    assert [request.headers["last-event-id"] for request in requests] == ["evt-0", "evt-1"]
     assert isinstance(reply, SessionMessage)
     assert isinstance(reply.message, JSONRPCError)
     assert reply.message.id == "listen-1"
